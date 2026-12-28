@@ -9,24 +9,19 @@ if [[ -z "${_GIT_PULL_ALL_LINEBUF:-}" ]] && [[ ! -t 1 ]]; then
 fi
 
 # --- Configuration ---
-DIRECTORIES_FILE="directories.txt" # File containing the list of top-level directories
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIRECTORIES_FILE="directories.txt" # Relative to cwd; falls back to SCRIPT_DIR
 SKIP_CLEAN_CHECK=false             # Set to true to skip checking for local changes
 STASHED=false                      # Default value for stashing changes
 debug_mode=false                   # Default value for debug mode
 convert_ssh_to_https=false         # Default value for converting SSH to HTTPS
 show_details=false                 # Default value for showing repository details (true only with --verbose)
 show_verbose=false                 # Show full per-repo verbose output (restores old default)
+status_only=false                  # Scan only; print JSON; never pull
 PROGRESS_BAR_WIDTH=10              # ASCII bar width for [####------] style progress
 PROGRESS_NAME_WIDTH=40             # Truncate/pad repo basenames in progress lines
 PROGRESS_REASON_WIDTH=80           # Max chars for one-line error reasons under progress
 LAST_PULL_REASON=""                # Set by git_pull_directory for status=error summaries
-
-# Add a heading at the start of the program
-echo "================================"
-echo "Git Pull All Repositories Script"
-echo "================================"
-echo "This script scans directories for Git repositories and pulls updates."
-echo
 
 # --- Parse Command-Line Arguments ---
 while [[ $# -gt 0 ]]; do
@@ -56,12 +51,29 @@ while [[ $# -gt 0 ]]; do
       show_details=true
       shift
       ;;
+    --status-only)
+      status_only=true
+      shift
+      ;;
     *)
-      echo "Unknown option: $1"
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
 done
+
+if [[ "$status_only" != "true" ]]; then
+  echo "================================"
+  echo "Git Pull All Repositories Script"
+  echo "================================"
+  echo "This script scans directories for Git repositories and pulls updates."
+  echo
+fi
+
+# Prefer cwd directories.txt (callers often cd first); else the copy beside this script.
+if [[ ! -f "$DIRECTORIES_FILE" && -f "$SCRIPT_DIR/directories.txt" ]]; then
+  DIRECTORIES_FILE="$SCRIPT_DIR/directories.txt"
+fi
 
 # --- Functions ---
 
@@ -494,6 +506,124 @@ git_pull_directory() {
   fi
 }
 
+# --- Status-only helpers (no fetch, no pull) ---------------------------------
+
+# Classify one clone using local refs only. Prints: status|path|reason|branch|ahead|behind
+# status is one of: ok ahead behind diverged dirty no_upstream error
+classify_repo_status() {
+  local dir="$1"
+  local branch upstream porcelain ahead behind reason ab_out
+
+  if [[ ! -d "$dir/.git" ]]; then
+    printf '%s\n' "error|$dir|not a git repository||0|0"
+    return 0
+  fi
+
+  if ! branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null); then
+    printf '%s\n' "error|$dir|could not read HEAD||0|0"
+    return 0
+  fi
+  if [[ -z "$branch" || "$branch" == "HEAD" ]]; then
+    printf '%s\n' "no_upstream|$dir|detached HEAD|$branch|0|0"
+    return 0
+  fi
+
+  porcelain=$(git -C "$dir" status --porcelain=v1 --untracked-files=all 2>/dev/null || true)
+  upstream=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+  ahead=0
+  behind=0
+  if [[ -n "$upstream" ]]; then
+    ab_out=$(git -C "$dir" rev-list --left-right --count 'HEAD...@{upstream}' 2>/dev/null || true)
+    if [[ "$ab_out" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+      ahead="${BASH_REMATCH[1]}"
+      behind="${BASH_REMATCH[2]}"
+    fi
+  fi
+
+  if [[ -n "$porcelain" ]]; then
+    reason="dirty"
+    if [[ -n "$upstream" && ( "$ahead" -gt 0 || "$behind" -gt 0 ) ]]; then
+      reason="dirty; ahead $ahead behind $behind vs $upstream"
+    fi
+    printf '%s\n' "dirty|$dir|$reason|$branch|$ahead|$behind"
+    return 0
+  fi
+
+  if [[ -z "$upstream" ]]; then
+    printf '%s\n' "no_upstream|$dir|no upstream configured|$branch|0|0"
+    return 0
+  fi
+
+  if [[ "$ahead" -gt 0 && "$behind" -gt 0 ]]; then
+    printf '%s\n' "diverged|$dir|ahead $ahead behind $behind vs $upstream|$branch|$ahead|$behind"
+  elif [[ "$behind" -gt 0 ]]; then
+    printf '%s\n' "behind|$dir|behind $behind vs $upstream|$branch|$ahead|$behind"
+  elif [[ "$ahead" -gt 0 ]]; then
+    printf '%s\n' "ahead|$dir|ahead $ahead vs $upstream|$branch|$ahead|$behind"
+  else
+    printf '%s\n' "ok|$dir|in sync with $upstream|$branch|0|0"
+  fi
+}
+
+# Emit machine-readable JSON for --status-only. Exit 0 when the scan itself ran.
+emit_status_json() {
+  local -a repo_list=("$@")
+  local tmp line status path reason branch ahead behind
+  tmp=$(mktemp -t repo-current-status.XXXXXX) || {
+    echo '{"ok":false,"error":"mktemp failed"}' >&2
+    return 1
+  }
+
+  {
+    printf 'scanned\t%d\n' "${#repo_list[@]}"
+    for path in "${repo_list[@]}"; do
+      line=$(classify_repo_status "$path")
+      IFS='|' read -r status path reason branch ahead behind <<<"$line"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$status" "$path" "$reason" "$branch" "$ahead" "$behind"
+    done
+  } >"$tmp"
+
+  python3 - "$tmp" <<'PY'
+import json, sys
+path = sys.argv[1]
+buckets = {
+    "ok": [], "behind": [], "ahead": [], "diverged": [],
+    "dirty": [], "no_upstream": [], "error": [],
+}
+scanned = 0
+with open(path, encoding="utf-8") as f:
+    first = f.readline().rstrip("\n")
+    if first.startswith("scanned\t"):
+        scanned = int(first.split("\t", 1)[1])
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        parts = line.split("\t", 5)
+        while len(parts) < 6:
+            parts.append("")
+        status, repo, reason, branch, ahead, behind = parts
+        entry = {
+            "path": repo,
+            "reason": reason,
+            "branch": branch or None,
+            "ahead": int(ahead or 0),
+            "behind": int(behind or 0),
+        }
+        if status not in buckets:
+            status = "error"
+        buckets[status].append(entry)
+totals = {k: len(v) for k, v in buckets.items()}
+totals["scanned"] = scanned
+# `ok` is the run flag; repo lists live under `repos` (including repos.ok).
+out = {"ok": True, "scanned": scanned, "totals": totals, "repos": buckets}
+print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+PY
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
 # --- Main Script ---
 
 # Fix repository counting logic
@@ -512,11 +642,19 @@ declare -a repo_dirs
 
 # Check if the directories file exists and is not empty
 if [[ ! -f "$DIRECTORIES_FILE" ]]; then
+  if [[ "$status_only" == "true" ]]; then
+    echo '{"ok":false,"error":"directories file missing","path":"'"$DIRECTORIES_FILE"'"}'
+    exit 0
+  fi
   echo "Warning: The directories file '$DIRECTORIES_FILE' does not exist."
   echo "Creating an empty '$DIRECTORIES_FILE' file. Please add directories to this file."
   touch "$DIRECTORIES_FILE"
   exit 1
 elif [[ ! -s "$DIRECTORIES_FILE" ]]; then
+  if [[ "$status_only" == "true" ]]; then
+    python3 -c 'import json; print(json.dumps({"ok":True,"scanned":0,"totals":{"scanned":0,"ok":0,"behind":0,"ahead":0,"diverged":0,"dirty":0,"no_upstream":0,"error":0},"repos":{"ok":[],"behind":[],"ahead":[],"diverged":[],"dirty":[],"no_upstream":[],"error":[]}},separators=(",",":")))'
+    exit 0
+  fi
   echo "Warning: The directories file '$DIRECTORIES_FILE' is empty."
   echo "Please add directories to this file."
   exit 1
@@ -550,11 +688,13 @@ while IFS= read -r raw_directory; do
 
   # Skip empty lines and comments
   if [[ -n "$expanded_dir" && ! "$expanded_dir" =~ ^# ]]; then
-    echo "Scanning directory: $expanded_dir for Git repositories..."
+    if [[ "$status_only" != "true" ]]; then
+      echo "Scanning directory: $expanded_dir for Git repositories..."
+    fi
 
     # Add debug log to confirm the find command is executed
     if [[ "$debug_mode" == "true" ]]; then
-      echo "DEBUG: Executing find command in directory: '$expanded_dir'"
+      echo "DEBUG: Executing find command in directory: '$expanded_dir'" >&2
     fi
 
     # Find directories that contain a .git entry (i.e. repo roots) and prune
@@ -562,25 +702,25 @@ while IFS= read -r raw_directory; do
     # terraform's .terraform/modules/<name>/.git.
     while IFS= read -r -d $'\0' repo_dir; do
       if [[ "$debug_mode" == "true" ]]; then
-        echo "DEBUG: Found repository at $repo_dir"
+        echo "DEBUG: Found repository at $repo_dir" >&2
       fi
       if [[ -d "$repo_dir" ]]; then
         # Linked worktrees have a .git file, not a .git directory — skip them.
         if [[ -f "$repo_dir/.git" ]]; then
           if [[ "$debug_mode" == "true" ]]; then
-            echo "DEBUG: Skipping linked worktree: $repo_dir"
+            echo "DEBUG: Skipping linked worktree: $repo_dir" >&2
           fi
           skipped_worktree_repos+=("$repo_dir: Skipped linked worktree")
           continue
         fi
         if [[ "$debug_mode" == "true" ]]; then
-          echo "DEBUG: Adding repository directory to process: $repo_dir"
+          echo "DEBUG: Adding repository directory to process: $repo_dir" >&2
         fi
         # Store repo paths instead of processing immediately
         repo_dirs+=("$repo_dir")
       else
         if [[ "$debug_mode" == "true" ]]; then
-          echo "DEBUG: Skipping invalid directory: $repo_dir"
+          echo "DEBUG: Skipping invalid directory: $repo_dir" >&2
         fi
       fi
     done < <(find "$expanded_dir" -type d \( -exec test -e {}/.git \; \) -prune -print0)
@@ -604,6 +744,11 @@ if [[ "$debug_mode" == "true" ]]; then
 fi
 
 repos_skipped_worktrees=${#skipped_worktree_repos[@]}
+if [[ "$status_only" == "true" ]]; then
+  emit_status_json "${repo_dirs[@]}"
+  exit 0
+fi
+
 if [[ "$repos_skipped_worktrees" -gt 0 ]]; then
   echo "Skipping $repos_skipped_worktrees linked worktree(s) (not primary clones)."
 fi

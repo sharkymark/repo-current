@@ -29,6 +29,7 @@ $HOME/projects
 
 ### Options
 
+- `--status-only`: Scan `directories.txt` clones without pulling; print one JSON object on stdout and exit 0 when the scan ran. Uses local refs only (no fetch). Shape: `{ ok, scanned, totals, repos: { ok, behind, ahead, diverged, dirty, no_upstream, error } }` — each repo entry has `path`, `reason`, `branch`, `ahead`, `behind`.
 - `--no-detail`, `--summary-only`: Hide individual repository processing details; still show live `i/N` progress, then the affected-repos summary and counts
 - `--verbose`, `--detail`: Show full per-repo processing details (old verbose default)
 - `--stash`: Stash local changes before pulling and pop them after pulling
